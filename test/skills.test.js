@@ -67,6 +67,18 @@ test('apply registers 18 tutor tools plus the learn-expert / grill-me / grill-wi
     assert.match(learn.content, /先问/);
     assert.match(learn.content, /不进行任何测验题/);
     assert.match(learn.content, /正确答案/);
+    assert.match(learn.content, /初始路线图最多 10 个节点/);
+    assert.match(learn.content, /format: "md"/);
+    assert.match(learn.content, /导出学习记录/);
+
+    // Initial-roadmap cap and the Markdown export format are discoverable from
+    // the tool schemas the model sees.
+    const roadmapTool = registeredTools.find(({ tool }) => tool.name === 'ai_learn_create_roadmap').tool;
+    assert.match(roadmapTool.description, /at most 10 nodes/);
+    const exportTool = registeredTools.find(({ tool }) => tool.name === 'ai_learn_export').tool;
+    assert.match(exportTool.description, /format="md"/);
+    assert.deepEqual(Array.from(exportTool.parameters.properties.format.enum), ['json', 'md']);
+    assert.equal(typeof exportTool.parameters.properties.roadmapId, 'object');
 
     // --- shared grilling engine is present in both skills ---
     for (const skill of [grillMe, grillWithDocs]) {

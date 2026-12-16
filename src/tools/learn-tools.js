@@ -41,7 +41,7 @@ const learnerParam = {
  *
  * @param {{ registry: import('../store/learner-registry.js').LearnerRegistry, masteryThreshold: number }} deps
  */
-export function createLearnTools({ registry, masteryThreshold }) {
+export function createLearnTools({ registry, masteryThreshold, exportRecord }) {
   const stores = (exec, args) => registry.stores(exec, args?.learnerId);
   // Slim roadmap projection for the conversation tool-view card (F1).
   const roadmapMeta = (_args, roadmap) => ({
@@ -96,13 +96,13 @@ export function createLearnTools({ registry, masteryThreshold }) {
   const createRoadmap = defineTool({
     name: 'ai_learn_create_roadmap',
     description:
-      'Break a topic into a DAG of concept nodes and create the learning roadmap. Nodes with a diagnosis estimate at or above the mastery threshold start as mastered; the first unmastered node becomes active. Returns the persisted Roadmap.',
+      'Break a topic into a DAG of concept nodes and create the learning roadmap. The INITIAL roadmap accepts at most 10 nodes (aim for 5-8): never overwhelm a beginner with a huge plan — merge related ideas into broader chapters now and add detail later with ai_learn_update_roadmap insertNode as gaps appear. Nodes with a diagnosis estimate at or above the mastery threshold start as mastered; the first unmastered node becomes active. Returns the persisted Roadmap.',
     parameters: {
       properties: {
         ...learnerParam,
         topic: { type: 'string' },
         materials: { type: 'array', items: { type: 'string' } },
-        nodes: { type: 'array', items: nodeSpecSchema, description: 'concept nodes in intended teaching order' },
+        nodes: { type: 'array', items: nodeSpecSchema, description: 'concept nodes in intended teaching order; initial roadmap: at most 10 nodes (5-8 recommended)' },
         estimates: { type: 'array', items: estimateSchema, description: 'estimates from the preceding diagnosis' },
       },
       required: ['topic', 'nodes'],
@@ -456,14 +456,26 @@ export function createLearnTools({ registry, masteryThreshold }) {
   const exportTool = defineTool({
     name: 'ai_learn_export',
     description:
-      'Export one learner\u2019s complete data (profile, roadmaps, diagnoses, review queue, notes) as a single portable JSON bundle file. Default target: <workspace>/dsh-learn/exports/learn-<id>-<timestamp>.dsh-learn.json. Share or back up this file; restore it with ai_learn_import.',
+      'Export one learner\u2019s data. format="json" (default): a portable JSON backup bundle (profile, roadmaps, diagnoses, review queue, notes) restored with ai_learn_import, saved under <workspace>/dsh-learn/exports/learn-<id>-<timestamp>.dsh-learn.json. ' +
+      'format="md": a single human-readable Markdown learning record for ONE course (roadmapId; defaults to the learner\u2019s most recently updated course) — conversation transcript (user/assistant turns, quiz questions and answers, assessments), learning route table, saved notes and the final-quiz report, like a learning diary. Default target: <workspace>/dsh-learn/exports/learn-expert-<topic>-<YYYY-MM-DD>.md. ' +
+      'Use format="md" when the learner asks to export their learning record / 学习记录 / 学习笔记 as Markdown; use json for backup, migration or sharing learning progress.',
     parameters: {
       properties: {
         ...learnerParam,
-        path: { type: 'string', description: 'absolute output path for the bundle; defaults to the exports folder' },
+        format: { type: 'string', enum: ['json', 'md'], description: 'json = portable backup bundle (default); md = readable Markdown learning record for one course' },
+        roadmapId: { type: 'string', description: 'for format="md": the course to export; defaults to the most recently updated roadmap' },
+        path: { type: 'string', description: 'optional absolute output path (for md use a path ending in .md); defaults to the exports folder' },
       },
     },
     async execute(args, exec) {
+      const format = args?.format ?? 'json';
+      if (format === 'md') {
+        if (typeof exportRecord !== 'function') {
+          throw new Error('Markdown learning-record export is unavailable in this context');
+        }
+        return exportRecord(args, exec);
+      }
+      if (format !== 'json') throw new Error('format must be "json" or "md"');
       return registry.exportLearner(exec, args?.learnerId, args?.path);
     },
   });

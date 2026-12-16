@@ -5,7 +5,7 @@
 ## 它能做什么
 
 - **备课与摸底**：给资料先读完再讲，没资料先调研；开讲前用几个问题（选项卡）摸清背景、基础与目标。
-- **章节路线图**：根据摸底结果生成章节式学习路线图，已会的跳过，讲解中暴露新盲区会动态补节点。
+- **章节路线图**：根据摸底结果生成章节式学习路线图，已会的跳过，讲解中暴露新盲区会动态补节点。**初始路线图最多 10 个节点（建议 5–8 个）**，内容多时先合并成粗粒度章节再动态补充，避免一上来就被十几二十个节点吓退。
 - **逐节教学**：每次回复 = 讲解一小段 + 一个问题（考验刚讲的内容，或顺势引入新知识点）；答错不直给答案，换角度重讲，掌握了才往下走。
 - **节末确认**：一节讲完、确认无疑问后给出本节核心总结卡片，并在同一轮对话里自然衔接下一节。
 - **易错点记录**：自动沉淀学习者反复出错与易混淆的知识点，后续讲解与出题针对性覆盖。
@@ -17,6 +17,7 @@
 - **对话内庆祝卡片**：节点评分解锁时，工具卡片变成彩色渐变卡并撒花祝贺；课程全部掌握时撒花加倍。
 - **结业测验（先征求同意）**：全部节点掌握后，先问你要不要来一场结业测验；明确同意才进行，拒绝就不测、也不再追问。同意后一题一问自适应出题，覆盖每个节点：**答对就往深问一层**（理解 → 应用 → 迁移/综合/边界），**答错就立刻告诉你正确答案和原因**（这是结业测验与平时苏格拉底式教学的刻意区别）。最后出一份**逐节点知识盘查报告**：每个节点标为扎实 / 半懂 / 没掌握，附你的原话证据，再给强项、漏洞、误解与纠正、下一步补法；报告保存在课程数据里，也会显示在课堂仪表盘和对话内的报告卡片上。
 - **反向拷问技能 `grill-me` / `grill-with-docs`**：把 AI 变成采访者，反过来一次一个地拷问你脑子里的方案——每个问题都附推荐答案；事实由 AI 自己查，决策必须你拍板；达成共识前不动手。`grill-me` 纯对话、不写文件；`grill-with-docs` 边问边把已确认的术语和决策写进项目根目录的 `CONTEXT.md`。
+- **导出学习记录（Markdown）**：把一门课导出成一份学习日记式的 `.md` 文件——标题与学习进度、**对话记录**（用户/助手原文、`### 提问` 与 `[Quiz Response]`、`### 学习路线` 表、`### 掌握度评估`）、学习笔记、结业测验知识报告，格式参考用户提供的 sitor 学习记录。课程详情页有「📄 导出学习记录」按钮、分析页也有入口；对话里说「导出学习记录」会调用 `ai_learn_export({format:'md'})` 存到 `<工作区>/dsh-learn/exports/learn-expert-<主题>-<YYYY-MM-DD>.md`。
 - **插件详情页画像卡**：查看/编辑学习者画像（背景、强项、易错点计数、讲解与节奏偏好）。
 
 ## 使用方式
@@ -60,7 +61,7 @@ plugin_manager install_bundle → target: <本仓库目录绝对路径>
 ```
 <工作区>/dsh-learn/
 ├── learn-<learnerId>/{profile.json, review-queue.json, roadmaps/, diagnoses/, notes/}
-└── exports/        # ai_learn_export 导出的 .dsh-learn.json 包（可 ai_learn_import 迁移）
+└── exports/        # ai_learn_export 导出的 .md 学习记录 / .dsh-learn.json 备份包（可 ai_learn_import 迁移）
 ```
 
 无工作区时回退到 `$DSH_HOME/dsh-learn`（可在 `cordis.patch.yml` 的 config.dataDir 覆盖）。
@@ -73,6 +74,7 @@ plugin_manager install_bundle → target: <本仓库目录绝对路径>
 | `masteryThreshold` | `80` | 四维掌握度解锁阈值 |
 | `masteryWeights` | 等权 | `{ accuracy, depth, transfer, discrimination }` |
 | `reviewReminder` | `recent` | 到期复习提醒对象：`recent` / `all` / `off` |
+| `maxInitialNodes` | `10` | 初始路线图节点数上限（`createRoadmap` 硬校验；后续 `insertNode` 不受限） |
 
 ## 健壮性与安全（v1.2.1）
 
@@ -122,6 +124,23 @@ plugin_manager install_bundle → target: <本仓库目录绝对路径>
 - 学习者中途喊停就停，不催、不出不完整报告；数据保留，下次可继续。
 - 回归测试：`npm test`（零依赖，Node 内置测试运行器）；见 `test/final-exam.test.js` 与 `test/skills.test.js`。
 
+## 学习记录导出（v1.4.0）
+
+- **入口**：
+  - 课堂 → 点开任意课程 → 标题旁「📄 导出学习记录」；
+  - 分析面板右上角「📄 导出学习记录」（导出当前选中/第一个课程）；
+  - 对话里说「导出学习记录 / 导出 md / 给我一份学习笔记」→ 模型调用 `ai_learn_export({ format: 'md', roadmapId? })`，文件落到 `<工作区>/dsh-learn/exports/learn-expert-<主题>-<YYYY-MM-DD>.md`（也可传 `path` 指定位置）。
+- **文件形态**（对应示例 `sitor-<主题>-<日期>.md`）：
+  - `# <主题> 学习记录`
+  - `> 导出时间: YYYY-MM-DD HH:mm | 学习进度: m/n 已掌握`
+  - `## 对话记录`：只收真实用户消息和助手正文（过滤掉 system reminder、思考过程和工具调用噪音）；`ask_user_question` 渲染成 `### 提问` 编号题 + 选项 + `**用户**: [Quiz Response] ...`；`ai_learn_create_roadmap` / `update_roadmap` 渲染成 `### 学习路线` 表格；`ai_learn_assess_mastery` 渲染成 `### 掌握度评估 — <节点> (通过)` + 分数 + 总结；
+  - `## 学习笔记`（如有保存的结课笔记）；
+  - `## 结业测验 · 知识盘查`（如有结业测验）：总结、逐节点判定表、强项/漏洞/误解/补法、每题作答与错题正确答案、原因。
+- **对话来源**：优先读取当前存活的会话事件；课程原会话已不在运行时，则通过 `sessionData`（或 `sessionPersistence`）读取持久化事件并按 surface 折叠还原。任何情况下读不到对话都会退化为结构化记录（路线表 + 掌握度评估 + 笔记 + 测验报告），不会导出失败。
+- **接口**：`GET /dsh-learn-expert/api/record?learnerId=&roadmapId=&root=` 返回 `text/markdown` 附件（RFC 5987 中文文件名）；`root` 可选，默认按 learnerId 在所有已知根中查找。
+- **节点上限**：`ai_learn_create_roadmap` / `ProgressStore.createRoadmap` 对初始路线图做硬校验，超过 10 个（默认）直接拒绝并提示先合并成粗章节；后续 `insertNode` 动态补充不受这个初始上限影响。`config.maxInitialNodes` 可调。
+- **安全**：路径仍走 `requireId`/`safeJoin`，与现有 JSON 导出同样的同源检查；Markdown 内容只来自本地会话与学习数据。
+
 ## 结构
 
 ```
@@ -132,8 +151,9 @@ src/skills/tutor/        教学协议 SKILL.md + prompts/（tutor-system / diagn
 src/skills/grill/        反向拷问引擎 + grill-me / grill-with-docs 两个内置技能
 src/tools/ src/store/    工具定义、学习者注册表、进度/复习/画像存储
 src/core/                概念图、DAG 布局、SM-2、章节状态机、结业测验进度推导
+src/learning-record.js   学习记录 Markdown 渲染（会话事件→消息、提问/路线/评估块、笔记、结业报告）
 src/analysis.js          面板数据聚合
-test/                    结业测验门禁/自适应/报告与技能注册回归测试
+test/                    结业测验门禁/自适应/报告、学习记录渲染/导出、初始节点上限、技能注册等回归测试
 ```
 
 License: MIT

@@ -71,7 +71,14 @@ function assertSafeRelative(path) {
  * `learn-default/` on first access.
  */
 export class LearnerRegistry {
-  constructor({ fallbackRoot, workingDirectory = null, resolveWorkingDirectory = null, masteryThreshold = 80, masteryWeights } = {}) {
+  constructor({
+    fallbackRoot,
+    workingDirectory = null,
+    resolveWorkingDirectory = null,
+    masteryThreshold = 80,
+    masteryWeights,
+    maxInitialNodes = 10,
+  } = {}) {
     if (!fallbackRoot) throw new Error('LearnerRegistry requires fallbackRoot');
     this.fallbackRoot = normalizeRoot(fallbackRoot) || fallbackRoot;
     this.workingDirectory = workingDirectory;
@@ -80,6 +87,7 @@ export class LearnerRegistry {
     this.resolveWorkingDirectory = resolveWorkingDirectory;
     this.masteryThreshold = masteryThreshold;
     this.masteryWeights = masteryWeights;
+    this.maxInitialNodes = maxInitialNodes;
     this.cache = new Map(); // learnerDir -> { profileStore, progressStore, reviewQueue }
     this.migrated = new Set(); // roots already checked for the legacy flat layout
     // canonicalRoot -> real root. Every root a tool call resolved to, so the
@@ -177,6 +185,7 @@ export class LearnerRegistry {
         progressStore: new ProgressStore(dir, {
           masteryThreshold: this.masteryThreshold,
           masteryWeights: this.masteryWeights,
+          maxInitialNodes: this.maxInitialNodes,
         }),
         reviewQueue: new ReviewQueue(dir),
       };

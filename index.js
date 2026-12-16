@@ -1,15 +1,22 @@
 import { readFileSync } from 'node:fs';
 import { mkdir, rm, stat, writeFile, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildAnalysis } from './src/analysis.js';
 import { layoutDag } from './src/core/dag-layout.js';
 import { finalExamSummary } from './src/core/final-exam.js';
+import {
+  contentDisposition,
+  defaultRecordFileName,
+  messagesFromSessionEvents,
+  renderLearningRecord,
+} from './src/learning-record.js';
 import { readJson, writeJson } from './src/store/json-file.js';
-import { LearnerRegistry } from './src/store/learner-registry.js';
+import { LearnerRegistry, slugLearnerId } from './src/store/learner-registry.js';
 import { assertSafeId, isLearnRoot, normalizeRoot, safeJoin } from './src/store/paths.js';
 import { ProfileStore } from './src/store/profile-store.js';
+import { ProgressStore } from './src/store/progress-store.js';
 import { ReviewQueue } from './src/store/review-queue.js';
 import { createLearnTools } from './src/tools/learn-tools.js';
 import { createTutorGate } from './src/tools/activation.js';
@@ -171,6 +178,7 @@ function readRootOrNull(value) {
  *   dataDir           fallback storage root; default $DSH_HOME/dsh-learn
  *   masteryThreshold  unlock threshold, default 80
  *   masteryWeights    { accuracy, depth, transfer, discrimination }, default equal
+ *   maxInitialNodes   initial roadmap size cap, default 10 (insertNode is not capped)
  *   reviewReminder    'recent' (default) | 'all' | 'off' — who gets woken when reviews come due
  */
 export function apply(ctx, config = {}) {
@@ -178,6 +186,7 @@ export function apply(ctx, config = {}) {
     config.dataDir ??
     join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'dsh-learn');
   const masteryThreshold = config.masteryThreshold ?? 80;
+  const maxInitialNodes = config.maxInitialNodes ?? 10;
   const reminderMode = config.reviewReminder ?? 'recent';
 
   const registry = new LearnerRegistry({
@@ -192,11 +201,150 @@ export function apply(ctx, config = {}) {
     },
     masteryThreshold,
     masteryWeights: config.masteryWeights,
+    maxInitialNodes,
   });
 
-  const tools = createLearnTools({ registry, masteryThreshold });
+  const tools = createLearnTools({
+    registry,
+    masteryThreshold,
+    exportRecord: (args, exec) => exportLearningRecordTool(args, exec),
+  });
   const reminderStatePath = join(fallbackRoot, 'reminder-state.json');
   const courseMeta = makeCourseMetaStore(join(fallbackRoot, 'course-meta.json'));
+
+  /** Read the live or persisted event log of one chat session (best effort). */
+  async function loadSessionMessages(sessionId) {
+    if (!sessionId) return { messages: [], source: 'none', error: null };
+    let lastError = null;
+    try {
+      const live = ctx.get('sessions')?.get?.(sessionId);
+      if (live) {
+        const events = typeof live.snapshotEvents === 'function' ? live.snapshotEvents() : null;
+        if (Array.isArray(events) && events.length > 0) {
+          return { messages: messagesFromSessionEvents(events), source: 'live', error: null };
+        }
+        if (typeof live.deriveMessages === 'function') {
+          return { messages: live.deriveMessages(), source: 'live', error: null };
+        }
+      }
+    } catch (error) {
+      lastError = error;
+    }
+    try {
+      const dataService = ctx.get('sessionData');
+      if (dataService && typeof dataService.open === 'function') {
+        const data = await dataService.open(sessionId, { mode: 'read' });
+        const events =
+          typeof data?.snapshotEvents === 'function' ? data.snapshotEvents() : await data?.readEvents?.();
+        return { messages: messagesFromSessionEvents(events), source: 'stored', error: null };
+      }
+    } catch (error) {
+      lastError = error;
+    }
+    try {
+      const persistence = ctx.get('sessionPersistence');
+      if (persistence && typeof persistence.open === 'function') {
+        const handle = await persistence.open(sessionId, 'read');
+        try {
+          const read = await handle.read();
+          return { messages: messagesFromSessionEvents(read?.events), source: 'stored', error: null };
+        } finally {
+          try { await handle.close?.(); } catch { /* ignore */ }
+        }
+      }
+    } catch (error) {
+      lastError = error;
+    }
+    return {
+      messages: [],
+      source: 'none',
+      error: lastError ? String(lastError?.message ?? lastError) : 'no session reader service',
+    };
+  }
+
+  /** Read saved tutor notes for one roadmap, in node order. */
+  async function readCourseNotes(dir, roadmapId, roadmap) {
+    const notes = [];
+    for (const node of roadmap.nodes ?? []) {
+      try {
+        const file = safeJoin(dir, 'notes', roadmapId, `${node.id}.md`);
+        const content = await readFile(file, 'utf8');
+        if (content.trim()) notes.push({ nodeId: node.id, title: node.title, content });
+      } catch { /* no note for this node */ }
+    }
+    return notes;
+  }
+
+  /**
+   * Build the Markdown learning record for one course: transcript + route +
+   * assessments + notes + final-quiz report. `root` is a dsh-learn data root.
+   */
+  async function buildLearningRecord({ root, learnerId, roadmapId, sessionId, exportedAt = Date.now() }) {
+    const dir = registry.learnerDir(root, learnerId);
+    const progressStore = new ProgressStore(dir, {
+      masteryThreshold,
+      masteryWeights: config.masteryWeights,
+      maxInitialNodes,
+    });
+    const roadmap = await progressStore.getRoadmap(roadmapId);
+    const notes = await readCourseNotes(dir, roadmapId, roadmap);
+    let messages = [];
+    let transcriptSource = 'none';
+    let transcriptError = null;
+    if (sessionId) {
+      const loaded = await loadSessionMessages(sessionId);
+      messages = loaded.messages ?? [];
+      transcriptSource = messages.length > 0 ? loaded.source : 'none';
+      transcriptError = loaded.error ?? null;
+    }
+    const markdown = renderLearningRecord({ roadmap, learnerId, messages, notes, exportedAt });
+    return {
+      roadmap,
+      markdown,
+      fileName: defaultRecordFileName(roadmap.topic, exportedAt),
+      transcriptSource,
+      transcriptMessageCount: messages.length,
+      transcriptError,
+    };
+  }
+
+  /**
+   * `ai_learn_export({format:'md'})`: write one course's Markdown learning
+   * record. Default target: <data root>/exports/learn-expert-<topic>-<date>.md.
+   */
+  async function exportLearningRecordTool(args = {}, exec = {}) {
+    const { root, learnerId, dir } = await registry.stores(exec, args?.learnerId);
+    const progressStore = new ProgressStore(dir, {
+      masteryThreshold,
+      masteryWeights: config.masteryWeights,
+      maxInitialNodes,
+    });
+    let roadmapId = typeof args?.roadmapId === 'string' && args.roadmapId.trim() ? args.roadmapId.trim() : null;
+    if (!roadmapId) {
+      const latest = (await progressStore.listRoadmaps())[0];
+      if (!latest) throw new Error('no roadmap to export for this learner');
+      roadmapId = latest.id;
+    }
+    const meta = await courseMeta.get(root, learnerId, roadmapId).catch(() => ({}));
+    const sessionId = meta?.sessionId ?? exec?.agent?.session?.id ?? null;
+    const built = await buildLearningRecord({ root, learnerId, roadmapId, sessionId });
+    let target;
+    if (typeof args?.path === 'string' && args.path.trim()) {
+      target = resolve(args.path.trim());
+    } else {
+      target = join(root, 'exports', built.fileName);
+    }
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, built.markdown, 'utf8');
+    return {
+      path: target,
+      fileName: basename(target),
+      roadmapId: built.roadmap.id,
+      topic: built.roadmap.topic,
+      bytes: Buffer.byteLength(built.markdown, 'utf8'),
+      transcriptIncluded: built.transcriptMessageCount > 0,
+    };
+  }
 
   /**
    * Bind a roadmap to the chat session it is being taught in, so the 课堂 UI
@@ -358,6 +506,53 @@ export function apply(ctx, config = {}) {
                 sendJson(res, 200, bundle, {
                   'content-disposition': `attachment; filename="learn-expert-${learnerId}-${Date.now()}.json"`,
                 });
+                return;
+              }
+
+              if (sub === 'record' && req.method === 'GET') {
+                const learnerId = requireId(res, url.searchParams.get('learnerId') || 'default', 'learnerId');
+                if (!learnerId) return;
+                const roadmapId = requireId(res, url.searchParams.get('roadmapId') || '', 'roadmapId');
+                if (!roadmapId) return;
+                const rootFromQuery = url.searchParams.get('root');
+                let root;
+                let id;
+                if (rootFromQuery) {
+                  root = readRootOrNull(rootFromQuery);
+                  if (!root) {
+                    sendJson(res, 400, { error: 'root must be a dsh-learn data directory' });
+                    return;
+                  }
+                  id = slugLearnerId(learnerId);
+                } else {
+                  const found = await registry.findLearnerDir(null, learnerId);
+                  if (!found) {
+                    sendJson(res, 404, { error: `learner "${learnerId}" has no data` });
+                    return;
+                  }
+                  root = found.root;
+                  id = found.learnerId;
+                }
+                const meta = await courseMeta.get(root, id, roadmapId).catch(() => ({}));
+                let built;
+                try {
+                  built = await buildLearningRecord({
+                    root,
+                    learnerId: id,
+                    roadmapId,
+                    sessionId: meta?.sessionId ?? null,
+                  });
+                } catch (error) {
+                  const missing = /not found|no roadmap/i.test(String(error?.message ?? error));
+                  sendJson(res, missing ? 404 : 500, { error: String(error?.message ?? error) });
+                  return;
+                }
+                res.writeHead(200, {
+                  'content-type': 'text/markdown; charset=utf-8',
+                  'content-disposition': contentDisposition(built.fileName),
+                  'cache-control': 'no-store',
+                });
+                res.end(built.markdown);
                 return;
               }
 

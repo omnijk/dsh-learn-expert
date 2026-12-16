@@ -69,13 +69,17 @@ function textList(value, label) {
  *   <dataDir>/notes/{roadmapId}/{nodeId}.md
  */
 export class ProgressStore {
-  constructor(dataDir, { masteryThreshold = 80, masteryWeights } = {}) {
+  constructor(dataDir, { masteryThreshold = 80, masteryWeights, maxInitialNodes = 10 } = {}) {
     this.dataDir = dataDir;
     this.roadmapsDir = join(dataDir, 'roadmaps');
     this.diagnosesDir = join(dataDir, 'diagnoses');
     this.notesDir = join(dataDir, 'notes');
     this.masteryThreshold = masteryThreshold;
     this.masteryWeights = masteryWeights ?? { accuracy: 1, depth: 1, transfer: 1, discrimination: 1 };
+    // An initial roadmap must stay small enough not to intimidate the learner.
+    // Detail is added later, per exposed gap, through insertNode (not capped).
+    this.maxInitialNodes =
+      Number.isFinite(maxInitialNodes) && maxInitialNodes >= 1 ? Math.floor(maxInitialNodes) : 10;
   }
 
   roadmapPath(id) {
@@ -184,6 +188,12 @@ export class ProgressStore {
    */
   async createRoadmap({ topic, materials = [], nodes, estimates = [], threshold }) {
     validateNodeSpecs(nodes);
+    if (nodes.length > this.maxInitialNodes) {
+      throw new Error(
+        `initial roadmap supports at most ${this.maxInitialNodes} nodes (got ${nodes.length}); ` +
+          'merge related ideas into broader chapters and add detail later with insertNode',
+      );
+    }
     const sorted = topoSort(nodes);
     const cutoff = threshold ?? this.masteryThreshold;
 

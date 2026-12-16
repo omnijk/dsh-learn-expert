@@ -71,7 +71,7 @@ window.__ModuleLoader__.load({
     // Client locale service when present, else the browser, else Chinese.
     const DICT = {
       zh: {
-        title: '学习分析', refresh: '刷新', export: '导出数据',
+        title: '学习分析', refresh: '刷新', export: '导出数据', exportRecord: '导出学习记录', exportingRecord: '导出中…', exportRecordFailed: '导出失败',
         subtitle: 'learn-expert 私教：掌握进度折线图 ｜ 路线图 DAG ｜ 学习热力图 ｜ 复习队列',
         loading: '加载中…', loadFailed: '加载失败',
         crashed: '这个面板出错了', retry: '重试',
@@ -153,7 +153,7 @@ window.__ModuleLoader__.load({
         finalExamStrengths: '真正掌握的', finalExamGaps: '还没掌握的', finalExamMisconceptions: '误解与纠正', finalExamNextSteps: '接下来怎么补',
       },
       en: {
-        title: 'Learning analysis', refresh: 'Refresh', export: 'Export data',
+        title: 'Learning analysis', refresh: 'Refresh', export: 'Export data', exportRecord: 'Export learning record', exportingRecord: 'Exporting…', exportRecordFailed: 'Export failed',
         subtitle: 'learn-expert tutor: mastery timeline | roadmap DAG | activity heatmap | review queue',
         loading: 'Loading…', loadFailed: 'Load failed',
         crashed: 'This panel hit an error', retry: 'Retry',
@@ -290,6 +290,44 @@ window.__ModuleLoader__.load({
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json();
       });
+    }
+
+    /** Save a Blob as a file. Detached anchors and immediate revoke break some engines. */
+    function saveBlobFile(blob, filename) {
+      const a = document.createElement('a');
+      const url = URL.createObjectURL(blob);
+      a.href = url;
+      a.download = filename;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        a.remove();
+        URL.revokeObjectURL(url);
+      }, 1000);
+    }
+
+    /** Fetch the Markdown learning record for one course and download it. */
+    async function downloadLearningRecord(course) {
+      const qs = new URLSearchParams({
+        learnerId: course.learnerId ?? 'default',
+        roadmapId: course.roadmapId ?? course.id,
+      });
+      if (course.root) qs.set('root', course.root);
+      const res = await fetch(`/dsh-learn-expert/api/record?${qs.toString()}`, { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const disposition = res.headers.get('content-disposition') ?? '';
+      let filename = '';
+      const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+      if (encoded) {
+        try { filename = decodeURIComponent(encoded[1]); } catch { /* fall through */ }
+      }
+      if (!filename) {
+        const plain = /filename="([^"]+)"/i.exec(disposition);
+        if (plain) filename = plain[1];
+      }
+      if (!filename) filename = `learn-expert-record-${new Date().toISOString().slice(0, 10)}.md`;
+      saveBlobFile(await res.blob(), filename);
     }
 
     function fmtDate(t) {
@@ -1031,10 +1069,17 @@ window.__ModuleLoader__.load({
 
     function CourseDetailView({ course, t, onBack, onAsk, reload }) {
       const [tab, setTab] = useState('journey');
+      const [recordState, setRecordState] = useState(null);
       const done = course.nodeCount > 0 && course.masteredCount === course.nodeCount;
       const finalReport = course.finalExam?.status === 'completed' ? course.finalExam.report : null;
       const verdicts = new Map((finalReport?.nodes ?? []).map((n) => [n.nodeId, n.verdict]));
       const nodeTitles = new Map(course.nodes.map((n) => [n.id, n.title]));
+      const doExportRecord = () => {
+        setRecordState('busy');
+        downloadLearningRecord(course)
+          .then(() => setRecordState('ok'))
+          .catch(() => setRecordState('fail'));
+      };
       return h(React.Fragment, null,
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, marginTop: 4, flexWrap: 'wrap' } },
           h('button', {
@@ -1056,7 +1101,19 @@ window.__ModuleLoader__.load({
             }, label)),
           ),
         ),
-        h('h2', { style: { fontSize: 17, fontWeight: 650, margin: '16px 0 2px' } }, course.meta.alias ?? course.topic),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginTop: 16 } },
+          h('h2', { style: { fontSize: 17, fontWeight: 650, margin: '0 0 2px' } }, course.meta.alias ?? course.topic),
+          h('button', {
+            onClick: doExportRecord, disabled: recordState === 'busy',
+            title: t('exportRecord'),
+            style: {
+              cursor: 'pointer', fontSize: 12, padding: '4px 12px', borderRadius: 6,
+              border: `1px solid ${TOKEN.brand}`, background: 'transparent', color: TOKEN.brand,
+              opacity: recordState === 'busy' ? 0.5 : 1,
+            },
+          }, `📄 ${recordState === 'busy' ? t('exportingRecord') : t('exportRecord')}`),
+          recordState === 'fail' ? h('span', { style: { fontSize: 12, color: TOKEN.error } }, t('exportRecordFailed')) : null,
+        ),
         h('div', { style: { fontSize: 12, color: TOKEN.text2 } },
           t('masteredLine', { m: course.masteredCount, n: course.nodeCount }),
           done ? ` · ${t('state_COMPLETED')} 🎉` : '',
@@ -1498,6 +1555,7 @@ window.__ModuleLoader__.load({
       const [selected, setSelected] = useState(null);
       const [learner, setLearner] = useState(null);
       const [exporting, setExporting] = useState(false);
+      const [exportingRecord, setExportingRecord] = useState(false);
 
       const load = () => {
         setError(null);
@@ -1547,6 +1605,15 @@ window.__ModuleLoader__.load({
       };
 
       const dagPlan = selected ? plans[0] : allPlans[0];
+      const doExportRecord = () => {
+        if (!dagPlan) return;
+        setExportingRecord(true);
+        downloadLearningRecord({
+          learnerId: dagPlan.learnerId ?? 'default',
+          roadmapId: dagPlan.id,
+          root: dagPlan.root,
+        }).catch(() => {}).finally(() => setExportingRecord(false));
+      };
 
       return h('div', {
         style: embedded ? {} : {
@@ -1559,6 +1626,14 @@ window.__ModuleLoader__.load({
           embedded ? h('div', { style: { fontSize: 12, color: TOKEN.text2 } }, t('subtitle'))
             : h('h1', { style: { fontSize: 18, fontWeight: 650, margin: 0 } }, t('title')),
           h('div', { style: { display: 'flex', gap: 8 } },
+            h('button', {
+              onClick: doExportRecord, disabled: exportingRecord || !dagPlan,
+              style: {
+                cursor: 'pointer', fontSize: 12, padding: '4px 12px', borderRadius: 6,
+                border: `1px solid ${TOKEN.brand}`, background: 'transparent', color: TOKEN.brand,
+                opacity: exportingRecord || !dagPlan ? 0.5 : 1,
+              },
+            }, `📄 ${exportingRecord ? t('exportingRecord') : t('exportRecord')}`),
             h('button', {
               onClick: doExport, disabled: exporting || !learners.length,
               style: {
