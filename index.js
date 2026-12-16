@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildAnalysis } from './src/analysis.js';
 import { layoutDag } from './src/core/dag-layout.js';
+import { finalExamSummary } from './src/core/final-exam.js';
 import { readJson, writeJson } from './src/store/json-file.js';
 import { LearnerRegistry } from './src/store/learner-registry.js';
 import { assertSafeId, isLearnRoot, normalizeRoot, safeJoin } from './src/store/paths.js';
@@ -15,6 +16,7 @@ import { createTutorGate } from './src/tools/activation.js';
 
 const packageDir = dirname(fileURLToPath(import.meta.url));
 const skillDir = join(packageDir, 'src', 'skills', 'tutor');
+const grillDir = join(packageDir, 'src', 'skills', 'grill');
 
 export const inject = ['tools', 'sessions'];
 
@@ -272,7 +274,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => {
     // The toolset only exists for a session that asked for a tutor (see
     // src/tools/activation.js). A session that never mentions learning keeps
-    // the ~14 tool schemas out of its context entirely.
+    // the ~18 tool schemas out of its context entirely.
     const gate = createTutorGate();
     const when = (context) => gate.isActive(context?.agent);
     const disposers = tools.map((tool) => ctx.tools.register(withSessionBinding(tool), { when }));
@@ -410,6 +412,7 @@ export function apply(ctx, config = {}) {
                     topic: r.topic,
                     state: r.state,
                     dag: layoutDag(r.nodes ?? []),
+                    finalExam: finalExamSummary(r.finalExam),
                     createdAt: r.createdAt,
                     updatedAt: r.updatedAt,
                     nodeCount,
@@ -603,6 +606,41 @@ export function apply(ctx, config = {}) {
           resourceBase: { kind: 'directory', path: skillDir },
         }),
       );
+
+      // Reverse-interrogation skills (inspired by Matt Pocock's grill-me /
+      // grill-with-docs). Both share one prompt-only engine: the assistant
+      // interviews the user one question at a time, always with its
+      // recommended answer, researches facts itself and leaves decisions to
+      // the user. `grill-with-docs` additionally maintains CONTEXT.md.
+      try {
+        const grillCore = readFileSync(join(grillDir, 'grill-core.md'), 'utf8');
+        const grillSkill = (name, file, description, whenToUse) => ({
+          name,
+          description,
+          whenToUse,
+          content: `${readFileSync(join(grillDir, file), 'utf8')}\n\n${grillCore}`,
+          source: 'bundled',
+          resourceBase: { kind: 'directory', path: grillDir },
+        });
+        disposers.push(
+          skills.register(
+            grillSkill(
+              'grill-me',
+              'grill-me.md',
+              '反向拷问（grill-me）：AI 一次只问一个问题，每个问题都附上推荐答案；事实自己查、决策留给用户；达成共识前不动手。纯对话不写文件，用于把脑子里的想法/方案盘清楚。',
+              'Use ONLY when the user explicitly asks to be grilled or interviewed about an idea, plan, or design (e.g. "grill me", "拷问我", "帮我把这个方案问清楚", "别急着写，先问我几个问题"). Do NOT use for ordinary Q&A or when the user just wants you to implement something directly.',
+            ),
+          ),
+          skills.register(
+            grillSkill(
+              'grill-with-docs',
+              'grill-with-docs.md',
+              '反向拷问 + 文档沉淀（grill-with-docs）：用同一套 grill 引擎一次一问、附推荐答案，同时把已确认的术语和决策边问边写进项目根目录的 CONTEXT.md。适合正式功能/项目的需求与设计对齐。',
+              'Use ONLY when the user explicitly asks for grill-with-docs, or asks to grill/interview them while recording the agreed terminology and decisions in CONTEXT.md for a real feature or project. Do NOT use for ordinary Q&A, quick chats where docs are not wanted, or direct implementation requests.',
+            ),
+          ),
+        );
+      } catch { /* the two extra skills are optional: never break the tutor skill */ }
     }
     return () => {
       for (const dispose of disposers.splice(0)) dispose();

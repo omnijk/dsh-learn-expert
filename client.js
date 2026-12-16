@@ -146,6 +146,11 @@ window.__ModuleLoader__.load({
         reviewDueLine: '{n} 个知识点到期', reviewNoneLine: '今天没有到期复习',
         celebrateCourse: '这门课的知识点都掌握了，撒花！🎉', celebrateNode: '本节已掌握 🎉',
         lockedTip: '前置章节掌握后解锁', nodeIndex: '第 {n} 节',
+        // final exam / knowledge report (v1.3.0)
+        finalExamTitle: '结业测验 · 知识盘查',
+        finalExamStats: '扎实 {s} · 半懂 {p} · 没掌握 {g}',
+        finalExamSolid: '扎实', finalExamPartial: '半懂', finalExamGap: '没掌握',
+        finalExamStrengths: '真正掌握的', finalExamGaps: '还没掌握的', finalExamMisconceptions: '误解与纠正', finalExamNextSteps: '接下来怎么补',
       },
       en: {
         title: 'Learning analysis', refresh: 'Refresh', export: 'Export data',
@@ -221,6 +226,11 @@ window.__ModuleLoader__.load({
         reviewDueLine: '{n} concepts due', reviewNoneLine: 'Nothing due today',
         celebrateCourse: 'All concepts of this course mastered — confetti! 🎉', celebrateNode: 'Section mastered 🎉',
         lockedTip: 'Unlocks after prerequisites', nodeIndex: 'Section {n}',
+        // final exam / knowledge report (v1.3.0)
+        finalExamTitle: 'Final quiz · Knowledge report',
+        finalExamStats: 'Solid {s} · Partial {p} · Gap {g}',
+        finalExamSolid: 'solid', finalExamPartial: 'partial', finalExamGap: 'gap',
+        finalExamStrengths: 'Really mastered', finalExamGaps: 'Not yet mastered', finalExamMisconceptions: 'Misconceptions & corrections', finalExamNextSteps: 'What to do next',
       },
     };
     // depth/transfer/discrimination share keys with tool meta fields
@@ -927,7 +937,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function NodeRow({ course, node, index, t, onSaved }) {
+    function NodeRow({ course, node, index, t, onSaved, verdict }) {
       const [pane, setPane] = useState(null); // null | 'note' | 'map' | 'scratch'
       // Drafts live here so switching panes no longer throws away unsaved text.
       const [panes, setPanes] = useState({});
@@ -994,6 +1004,13 @@ window.__ModuleLoader__.load({
               color: node.status === 'locked' ? TOKEN.text2 : TOKEN.text,
             },
           }, node.title),
+          verdict ? h('span', {
+            style: {
+              fontSize: 11, padding: '1px 8px', borderRadius: 999, flexShrink: 0,
+              color: FINAL_VERDICT_COLOR[verdict] ?? TOKEN.text2,
+              border: `1px solid ${FINAL_VERDICT_COLOR[verdict] ?? TOKEN.border}`,
+            },
+          }, finalVerdictLabel(verdict, t)) : null,
           node.total != null ? h('span', { style: { fontSize: 11, color: TOKEN.text2 } }, t('avgScore', { n: node.total })) : null,
           node.status === 'locked'
             ? null
@@ -1015,6 +1032,9 @@ window.__ModuleLoader__.load({
     function CourseDetailView({ course, t, onBack, onAsk, reload }) {
       const [tab, setTab] = useState('journey');
       const done = course.nodeCount > 0 && course.masteredCount === course.nodeCount;
+      const finalReport = course.finalExam?.status === 'completed' ? course.finalExam.report : null;
+      const verdicts = new Map((finalReport?.nodes ?? []).map((n) => [n.nodeId, n.verdict]));
+      const nodeTitles = new Map(course.nodes.map((n) => [n.id, n.title]));
       return h(React.Fragment, null,
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, marginTop: 4, flexWrap: 'wrap' } },
           h('button', {
@@ -1052,10 +1072,21 @@ window.__ModuleLoader__.load({
               },
             }, h(Confetti, { count: 18 }), t('celebrateCourse'))
           : null,
+        finalReport
+          ? h('div', {
+              style: {
+                marginTop: 12, padding: '12px 16px', borderRadius: 10, fontSize: 12,
+                background: TOKEN.surface, border: `1px solid ${TOKEN.border}`, lineHeight: 1.6,
+              },
+            },
+              h('div', { style: { fontWeight: 650, fontSize: 13, marginBottom: 6 } }, `🧭 ${t('finalExamTitle')}`),
+              h(FinalExamReportBody, { report: finalReport, t, titles: nodeTitles }),
+            )
+          : null,
         tab === 'journey'
           ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 16 } },
               course.nodes.map((n, i) => h(NodeRow, {
-                key: n.id, course, node: n, index: i, t, onSaved: reload,
+                key: n.id, course, node: n, index: i, t, onSaved: reload, verdict: verdicts.get(n.id) ?? null,
               })),
             )
           : tab === 'map'
@@ -1785,6 +1816,58 @@ window.__ModuleLoader__.load({
       );
     }
 
+    const FINAL_VERDICT_COLOR = { solid: TOKEN.success, partial: TOKEN.warn, gap: TOKEN.error };
+
+    function finalVerdictLabel(verdict, t) {
+      if (verdict === 'solid') return t('finalExamSolid');
+      if (verdict === 'partial') return t('finalExamPartial');
+      return t('finalExamGap');
+    }
+
+    /**
+     * Body of the per-node final-quiz knowledge report. Shared by the course
+     * dashboard (persisted on roadmap.finalExam) and the in-conversation tool
+     * card (ai_learn_final_report result), so both tell the same story.
+     */
+    function FinalExamReportBody({ report, t, titles }) {
+      if (!report) return null;
+      const stats = report.stats ?? {};
+      const section = (label, items, color) => {
+        if (!Array.isArray(items) || items.length === 0) return null;
+        return h('div', { style: { marginTop: 8 } },
+          h('div', { style: { fontWeight: 600, color: color || TOKEN.text } }, label),
+          h('ul', { style: { margin: '2px 0 0', paddingLeft: 18 } },
+            items.map((item, i) => h('li', { key: i, style: { marginTop: 2 } }, item))),
+        );
+      };
+      return h(React.Fragment, null,
+        h('div', { style: { fontSize: 11, color: TOKEN.text2, marginBottom: 4 } },
+          t('finalExamStats', { s: stats.solidNodes ?? 0, p: stats.partialNodes ?? 0, g: stats.gapNodes ?? 0 })),
+        h('div', { style: { marginBottom: 6 } }, report.summary),
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+          (report.nodes ?? []).map((node) => {
+            const color = FINAL_VERDICT_COLOR[node.verdict] ?? TOKEN.warn;
+            const title = titles?.get?.(node.nodeId) ?? node.nodeId;
+            return h('div', { key: node.nodeId, style: { display: 'flex', alignItems: 'flex-start', gap: 8 } },
+              h('span', {
+                style: {
+                  flexShrink: 0, fontSize: 11, fontWeight: 600, color,
+                  border: `1px solid ${color}`, borderRadius: 999, padding: '1px 8px',
+                },
+              }, finalVerdictLabel(node.verdict, t)),
+              h('div', { style: { flex: 1, minWidth: 0 } },
+                h('span', { style: { fontWeight: 500 } }, title),
+                h('span', { style: { color: TOKEN.text2 } }, ` — ${node.evidence}`)),
+            );
+          }),
+        ),
+        section(t('finalExamStrengths'), report.strengths, TOKEN.success),
+        section(t('finalExamGaps'), report.gaps, TOKEN.error),
+        section(t('finalExamMisconceptions'), report.misconceptions, TOKEN.warn),
+        section(t('finalExamNextSteps'), report.nextSteps, TOKEN.brand),
+      );
+    }
+
     function MasteryCard(props) {
       const meta = toolMeta(props);
       if (!meta?.mastery) return h(ToolCardShell, { icon: '📊', title: `learn-expert · ${props.toolName}` }, null);
@@ -1873,6 +1956,15 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function FinalReportCard(props) {
+      const meta = toolMeta(props);
+      const t = props.t;
+      const report = meta?.report;
+      if (!report) return h(ToolCardShell, { icon: '🧭', title: `learn-expert · ${props.toolName}` }, null);
+      return h(ToolCardShell, { icon: '🧭', title: t('finalExamTitle'), tone: TOKEN.brand },
+        h(FinalExamReportBody, { report, t }));
+    }
+
     // ---- error boundary ---------------------------------------------------------
     // Without one, any render-time throw (a malformed course, a bad tool result)
     // unmounted the entire host slot, leaving a blank panel with no way back.
@@ -1949,6 +2041,7 @@ window.__ModuleLoader__.load({
           ctx.slots.register({ name: 'tool.call.toolview', key: 'ai_learn_update_roadmap' }, wrapCard(RoadmapCard)),
           ctx.slots.register({ name: 'tool.call.toolview', key: 'ai_learn_submit_answer' }, wrapCard(AnswerCard)),
           ctx.slots.register({ name: 'tool.call.toolview', key: 'ai_learn_review_due' }, wrapCard(ReviewDueCard)),
+          ctx.slots.register({ name: 'tool.call.toolview', key: 'ai_learn_final_report' }, wrapCard(FinalReportCard)),
         ]);
       },
     };

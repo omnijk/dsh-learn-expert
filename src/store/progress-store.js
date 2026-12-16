@@ -10,6 +10,7 @@ import {
   validateNodeSpecs,
 } from '../core/concept-graph.js';
 import { transition } from '../core/state-machine.js';
+import { finalEvidenceByNode, finalExamProgress } from '../core/final-exam.js';
 import { readJson, writeJson } from './json-file.js';
 import { withLock } from './lock.js';
 import { assertSafeId } from './paths.js';
@@ -27,14 +28,38 @@ function slugify(text) {
  * advanced the course. Accept real booleans and the two obvious string forms;
  * reject anything else instead of guessing.
  */
-function toPassed(value) {
+function toBoolean(value, field = 'value') {
   if (typeof value === 'boolean') return value;
   if (typeof value === 'string') {
     const text = value.trim().toLowerCase();
     if (text === 'true') return true;
     if (text === 'false') return false;
   }
-  throw new Error(`passed must be a boolean (got ${JSON.stringify(value)})`);
+  throw new Error(`${field} must be a boolean (got ${JSON.stringify(value)})`);
+}
+
+function toPassed(value) {
+  return toBoolean(value, 'passed');
+}
+
+function requireNonEmptyText(value, label) {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  return value.trim();
+}
+
+function optionalText(value, label) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') throw new Error(`${label} must be a string`);
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function textList(value, label) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new Error(`${label} must be an array of strings`);
+  return value.map((item, i) => requireNonEmptyText(item, `${label}[${i}]`));
 }
 
 /**
@@ -476,6 +501,383 @@ export class ProgressStore {
     }
     await this.saveRoadmap(roadmap);
     return { roadmap, passed: ok, consecutiveFails, remediate };
+    });
+  }
+
+  // ---- final exam ---------------------------------------------------------
+  //
+  // Only after every node is mastered. The learner must first be asked and
+  // explicitly agree (`recordFinalConsent(accepted=true)`); a refusal blocks
+  // every exam-question call. The quiz is adaptive: a correct answer below
+  // level 3 creates `pendingDeepen`, and the next registered question must be a
+  // deeper follow-up on that exact question. A wrong answer must carry the
+  // correct answer + explanation (the tutor reveals both immediately).
+  //
+  // Record shape on roadmap.finalExam:
+  //   { status, attempt, consentedAt, startedAt?, completedAt?, declinedAt?,
+  //     questions: [{ id, text, nodeIds, level, parentQuestionId, createdAt }],
+  //     attempts: [{ questionId, answer, correct, cause?, correctAnswer?, explanation?, at }],
+  //     pendingDeepen: null | { questionId, level, nextLevel, nodeIds },
+  //     report?: { summary, nodes, strengths, gaps, misconceptions, nextSteps, stats } }
+
+  async recordFinalConsent(roadmapId, accepted) {
+    const ok = toBoolean(accepted, 'accepted');
+    return this.mutate(async () => {
+      const roadmap = await this.getRoadmap(roadmapId);
+      if (!allMastered(roadmap)) {
+        throw new Error('the final quiz is only available after every node is mastered');
+      }
+      const current = roadmap.finalExam;
+
+      if (ok) {
+        // Already consented / in progress: idempotent, keep the collected data.
+        if (current?.status === 'accepted' || current?.status === 'in_progress') {
+          return { roadmap, finalExam: current, progress: finalExamProgress(roadmap, current) };
+        }
+        // A retake is explicit: archive the previous completed report first.
+        if (current?.status === 'completed') {
+          roadmap.finalExamHistory = [...(roadmap.finalExamHistory ?? []), current];
+        }
+        const history = roadmap.finalExamHistory ?? [];
+        const maxAttempt = Math.max(
+          0,
+          current && current.status !== 'declined' ? current.attempt ?? 0 : 0,
+          ...history.map((exam) => exam.attempt ?? 0),
+        );
+        const exam = {
+          attempt: maxAttempt + 1,
+          status: 'accepted',
+          consentedAt: Date.now(),
+          questions: [],
+          attempts: [],
+          pendingDeepen: null,
+        };
+        roadmap.finalExam = exam;
+        await this.saveRoadmap(roadmap);
+        return { roadmap, finalExam: exam, progress: finalExamProgress(roadmap, exam) };
+      }
+
+      if (current?.status === 'in_progress' || current?.status === 'completed') {
+        throw new Error(
+          'the final quiz has already started or finished; do not record a refusal over it — simply stop if the learner wants to pause',
+        );
+      }
+      // declined / never asked / consented-but-no-question-yet: record refusal.
+      const exam = {
+        attempt: current?.attempt ?? 1,
+        status: 'declined',
+        declinedAt: Date.now(),
+        questions: [],
+        attempts: [],
+        pendingDeepen: null,
+      };
+      roadmap.finalExam = exam;
+      await this.saveRoadmap(roadmap);
+      return { roadmap, finalExam: exam, progress: finalExamProgress(roadmap, exam) };
+    });
+  }
+
+  async addFinalQuestion(roadmapId, { text, nodeIds, level, parentQuestionId } = {}) {
+    return this.mutate(async () => {
+      const roadmap = await this.getRoadmap(roadmapId);
+      if (!allMastered(roadmap)) {
+        throw new Error('the final quiz is only available after every node is mastered');
+      }
+      const exam = roadmap.finalExam;
+      if (!exam) {
+        throw new Error(
+          'no final-quiz consent recorded yet; ask the learner and call ai_learn_final_offer before any final-exam question',
+        );
+      }
+      if (exam.status === 'declined') {
+        throw new Error('the learner declined the final quiz; do not ask any final-exam question');
+      }
+      if (exam.status === 'completed') {
+        throw new Error(
+          'the final quiz is already completed; only start a new attempt if the learner explicitly asks for a retake',
+        );
+      }
+      if (exam.status !== 'accepted' && exam.status !== 'in_progress') {
+        throw new Error(`the final quiz is in an unknown status "${exam.status}"`);
+      }
+
+      const questionText = requireNonEmptyText(text, 'text');
+      if (!Array.isArray(nodeIds) || nodeIds.length === 0) {
+        throw new Error('nodeIds must be a non-empty array of roadmap node ids covered by this question');
+      }
+      const ids = [...new Set(nodeIds)];
+      for (const nodeId of ids) {
+        if (!roadmap.nodes.some((node) => node.id === nodeId)) {
+          throw new Error(`nodeIds contains unknown node "${nodeId}"`);
+        }
+      }
+      if (!Number.isInteger(level) || level < 1 || level > 3) {
+        throw new Error('level must be an integer from 1 to 3 (1=recall/understanding, 2=application, 3=transfer/synthesis)');
+      }
+
+      // One live question at a time: the exam is adaptive, so the next
+      // question depends on the learner's answer to this one.
+      const answered = new Set(exam.attempts.map((attempt) => attempt.questionId));
+      const open = exam.questions.find((question) => !answered.has(question.id));
+      if (open) {
+        throw new Error(
+          `question "${open.id}" is still unanswered; wait for the learner's answer before registering another final-exam question`,
+        );
+      }
+
+      const pending = exam.pendingDeepen;
+      if (pending) {
+        if (parentQuestionId !== pending.questionId) {
+          throw new Error(
+            `the learner answered question "${pending.questionId}" correctly; you must ask a deeper follow-up on it first ` +
+              `(parentQuestionId="${pending.questionId}", level ${pending.nextLevel}) before moving on`,
+          );
+        }
+        if (level <= pending.level) {
+          throw new Error(
+            `a follow-up to "${pending.questionId}" must go deeper: level must be greater than ${pending.level}`,
+          );
+        }
+      }
+
+      let parent = null;
+      if (parentQuestionId !== undefined && parentQuestionId !== null && parentQuestionId !== '') {
+        parent = exam.questions.find((question) => question.id === parentQuestionId);
+        if (!parent) {
+          throw new Error(`parentQuestionId "${parentQuestionId}" is not a question of this final quiz`);
+        }
+        const parentAttempt = [...exam.attempts].reverse().find((attempt) => attempt.questionId === parentQuestionId);
+        if (!parentAttempt) {
+          throw new Error(
+            `question "${parentQuestionId}" has not been answered yet; wait for the learner's answer before asking a follow-up`,
+          );
+        }
+        if (!parentAttempt.correct) {
+          throw new Error(
+            `question "${parentQuestionId}" was answered incorrectly; do not deepen a failed question — tell the learner the correct answer and reason, then move on`,
+          );
+        }
+        if (level <= parent.level) {
+          throw new Error(
+            `a follow-up must go deeper: level must be greater than the parent's level ${parent.level}`,
+          );
+        }
+        if (!ids.some((id) => parent.nodeIds.includes(id))) {
+          throw new Error(
+            `a deeper follow-up must stay on at least one of the parent question's nodes (${parent.nodeIds.join(', ')})`,
+          );
+        }
+      }
+
+      let number = exam.questions.length + 1;
+      let id = `q${number}`;
+      while (exam.questions.some((question) => question.id === id)) {
+        number += 1;
+        id = `q${number}`;
+      }
+      const question = {
+        id,
+        text: questionText,
+        nodeIds: ids,
+        level,
+        parentQuestionId: parent?.id ?? null,
+        createdAt: Date.now(),
+      };
+      exam.questions.push(question);
+      exam.status = 'in_progress';
+      if (!exam.startedAt) exam.startedAt = Date.now();
+      exam.pendingDeepen = null;
+      await this.saveRoadmap(roadmap);
+      return { roadmap, finalExam: exam, question, progress: finalExamProgress(roadmap, exam) };
+    });
+  }
+
+  async recordFinalAnswer(roadmapId, { questionId, answer, correct, cause, correctAnswer, explanation } = {}) {
+    const ok = toBoolean(correct, 'correct');
+    return this.mutate(async () => {
+      const roadmap = await this.getRoadmap(roadmapId);
+      if (!allMastered(roadmap)) {
+        throw new Error('the final quiz is only available after every node is mastered');
+      }
+      const exam = roadmap.finalExam;
+      if (!exam || exam.status === 'declined') {
+        throw new Error('there is no active final quiz for this roadmap');
+      }
+      if (exam.status === 'completed') {
+        throw new Error('the final quiz is already completed; only a new attempt can record more answers');
+      }
+      if (exam.status !== 'accepted' && exam.status !== 'in_progress') {
+        throw new Error(`the final quiz is in an unknown status "${exam.status}"`);
+      }
+      const qid = requireNonEmptyText(questionId, 'questionId');
+      const question = exam.questions.find((item) => item.id === qid);
+      if (!question) throw new Error(`the final quiz has no question "${qid}"`);
+      if (exam.attempts.some((attempt) => attempt.questionId === qid)) {
+        throw new Error(
+          `question "${qid}" has already been answered; ask a new follow-up question instead of re-answering it`,
+        );
+      }
+      if (typeof answer !== 'string' || !answer.trim()) {
+        throw new Error('answer must contain the learner\u2019s answer (for silence or "I don\u2019t know", record those words)');
+      }
+
+      const attempt = { questionId: qid, answer, correct: ok, at: Date.now() };
+      if (!ok) {
+        if (typeof cause !== 'string' || !cause.trim()) {
+          throw new Error('cause is required when correct=false; classify the misconception');
+        }
+        let correctText;
+        let explanationText;
+        try {
+          correctText = requireNonEmptyText(correctAnswer, 'correctAnswer');
+          explanationText = requireNonEmptyText(explanation, 'explanation');
+        } catch (error) {
+          throw new Error(
+            `when correct=false you must tell the learner the answer and the reason: ${error.message}`,
+          );
+        }
+        attempt.cause = cause.trim();
+        attempt.correctAnswer = correctText;
+        attempt.explanation = explanationText;
+      } else {
+        const optionalAnswer = optionalText(correctAnswer, 'correctAnswer');
+        const optionalExplanation = optionalText(explanation, 'explanation');
+        if (optionalAnswer) attempt.correctAnswer = optionalAnswer;
+        if (optionalExplanation) attempt.explanation = optionalExplanation;
+      }
+      exam.attempts.push(attempt);
+
+      if (ok && question.level < 3) {
+        // The tutor owes the learner a deeper question before moving on.
+        exam.pendingDeepen = {
+          questionId: question.id,
+          level: question.level,
+          nextLevel: question.level + 1,
+          nodeIds: [...question.nodeIds],
+        };
+      } else if (exam.pendingDeepen?.questionId === question.id) {
+        exam.pendingDeepen = null;
+      }
+      await this.saveRoadmap(roadmap);
+
+      const nextStep = ok
+        ? question.level < 3
+          ? 'go-deeper'
+          : 'next-question-or-report'
+        : 'reveal-answer-and-reason';
+      return {
+        roadmap,
+        finalExam: exam,
+        question: {
+          id: question.id,
+          text: question.text,
+          nodeIds: question.nodeIds,
+          level: question.level,
+          parentQuestionId: question.parentQuestionId,
+        },
+        attempt,
+        nextStep,
+        nextLevel: ok && question.level < 3 ? question.level + 1 : null,
+        progress: finalExamProgress(roadmap, exam),
+      };
+    });
+  }
+
+  async recordFinalReport(roadmapId, input = {}) {
+    const { summary, nodes, strengths, gaps, misconceptions, nextSteps } = input;
+    return this.mutate(async () => {
+      const roadmap = await this.getRoadmap(roadmapId);
+      if (!allMastered(roadmap)) {
+        throw new Error('the final quiz is only available after every node is mastered');
+      }
+      const exam = roadmap.finalExam;
+      if (!exam || exam.status === 'declined') throw new Error('there is no active final quiz for this roadmap');
+      if (exam.status === 'completed') {
+        throw new Error('the final report has already been recorded for this attempt');
+      }
+      if (exam.status !== 'accepted' && exam.status !== 'in_progress') {
+        throw new Error(`the final quiz is in an unknown status "${exam.status}"`);
+      }
+      if ((exam.questions?.length ?? 0) === 0) {
+        throw new Error('cannot write the final report before any final-exam question has been asked');
+      }
+      if (exam.pendingDeepen) {
+        throw new Error(
+          `the learner answered question "${exam.pendingDeepen.questionId}" correctly; ask the deeper follow-up ` +
+            `(level ${exam.pendingDeepen.nextLevel}) before finishing the final quiz`,
+        );
+      }
+      const progress = finalExamProgress(roadmap, exam);
+      if (progress.unansweredQuestionIds.length > 0) {
+        throw new Error(`question(s) ${progress.unansweredQuestionIds.join(', ')} are still unanswered; wait for the answer`);
+      }
+      if (progress.uncoveredNodeIds.length > 0) {
+        throw new Error(
+          `every node must be tested before the final report; untested nodes: ${progress.uncoveredNodeIds.join(', ')}`,
+        );
+      }
+      const summaryText = requireNonEmptyText(summary, 'summary');
+      if (!Array.isArray(nodes) || nodes.length === 0) {
+        throw new Error('nodes must list a verdict for every roadmap node');
+      }
+      const evidence = finalEvidenceByNode(roadmap, exam);
+      const seen = new Set();
+      const normalized = new Map();
+      for (let i = 0; i < nodes.length; i += 1) {
+        const entry = nodes[i];
+        if (!entry || typeof entry !== 'object') throw new Error(`nodes[${i}] must be an object`);
+        const nodeId = requireNonEmptyText(entry.nodeId, `nodes[${i}].nodeId`);
+        if (seen.has(nodeId)) throw new Error(`nodes contains duplicate nodeId "${nodeId}"`);
+        seen.add(nodeId);
+        const bucket = evidence.get(nodeId);
+        if (!bucket) throw new Error(`nodes[${i}].nodeId "${nodeId}" is not a node of this roadmap`);
+        if (!['solid', 'partial', 'gap'].includes(entry.verdict)) {
+          throw new Error(`nodes[${i}].verdict must be "solid", "partial" or "gap"`);
+        }
+        const evidenceText = requireNonEmptyText(entry.evidence, `nodes[${i}].evidence`);
+        if (entry.verdict === 'solid') {
+          const deepest = bucket.attempts
+            .filter((attempt) => attempt.correct)
+            .reduce((max, attempt) => Math.max(max, attempt.level), 0);
+          if (deepest < 2) {
+            throw new Error(
+              `node "${nodeId}" cannot be marked solid without a correct deeper answer (level >= 2); ` +
+                'mark it partial/gap or ask a deeper follow-up first',
+            );
+          }
+        }
+        normalized.set(nodeId, { nodeId, verdict: entry.verdict, evidence: evidenceText });
+      }
+      const missing = roadmap.nodes.filter((node) => !seen.has(node.id)).map((node) => node.id);
+      if (missing.length > 0) {
+        throw new Error(`the final report must give a verdict for every node; missing: ${missing.join(', ')}`);
+      }
+
+      const ordered = roadmap.nodes.map((node) => normalized.get(node.id));
+      const report = {
+        createdAt: Date.now(),
+        summary: summaryText,
+        nodes: ordered,
+        strengths: textList(strengths, 'strengths'),
+        gaps: textList(gaps, 'gaps'),
+        misconceptions: textList(misconceptions, 'misconceptions'),
+        nextSteps: textList(nextSteps, 'nextSteps'),
+        stats: {
+          totalNodes: roadmap.nodes.length,
+          solidNodes: ordered.filter((node) => node.verdict === 'solid').length,
+          partialNodes: ordered.filter((node) => node.verdict === 'partial').length,
+          gapNodes: ordered.filter((node) => node.verdict === 'gap').length,
+          questions: exam.questions.length,
+          answers: exam.attempts.length,
+          correct: exam.attempts.filter((attempt) => attempt.correct).length,
+        },
+      };
+      exam.report = report;
+      exam.status = 'completed';
+      exam.completedAt = Date.now();
+      exam.pendingDeepen = null;
+      await this.saveRoadmap(roadmap);
+      return { roadmap, finalExam: exam, report };
     });
   }
 

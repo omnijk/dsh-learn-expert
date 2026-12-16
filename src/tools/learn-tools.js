@@ -154,7 +154,7 @@ export function createLearnTools({ registry, masteryThreshold }) {
   const assessMastery = defineTool({
     name: 'ai_learn_assess_mastery',
     description:
-      'Score a node on four dimensions (accuracy, depth, transfer, discrimination, each 0-100) from the dialogue. total >= 80 unlocks the next node; 60-79 keeps questioning; < 60 triggers re-teaching from another angle. The rationale MUST quote the learner\u2019s own words.',
+      'Score a node on four dimensions (accuracy, depth, transfer, discrimination, each 0-100) from the dialogue. total >= 80 unlocks the next node; 60-79 keeps questioning; < 60 triggers re-teaching from another angle. The rationale MUST quote the learner\u2019s own words. When this was the last node (result.courseCompleted=true): congratulate, give the course summary, and THEN ask with ask_user_question whether the learner wants a final quiz; record the answer with ai_learn_final_offer — never start the quiz without explicit consent.',
     parameters: {
       properties: {
         ...learnerParam,
@@ -202,6 +202,13 @@ export function createLearnTools({ registry, masteryThreshold }) {
         nodeStatus: result.node.status,
         nextNodeId: result.nextNodeId,
         courseCompleted: result.courseCompleted,
+        ...(result.courseCompleted
+          ? {
+              finalExamConsentRequired: true,
+              nextStep:
+                'Course completed: celebrate and summarise. Then ask via ask_user_question whether the learner wants a final quiz; call ai_learn_final_offer with their answer. Do not ask any exam question before accepted=true.',
+            }
+          : {}),
       };
     },
   });
@@ -482,6 +489,205 @@ export function createLearnTools({ registry, masteryThreshold }) {
     },
   });
 
+  // ---- final quiz (only after every node is mastered) ---------------------
+
+  const finalOffer = defineTool({
+    name: 'ai_learn_final_offer',
+    description:
+      'Record the learner\u2019s answer to the final-quiz consent question. Call ONLY after every node is mastered AND you have explicitly asked the learner whether they want a final quiz (use ask_user_question with agree / decline options) and received their answer. accepted=true only on a clear yes: starts the final quiz. accepted=false on no / skip / decline: the final quiz is skipped — never ask any final-exam question afterwards. If the learner later explicitly asks for a retake, accepted=true archives the completed report and starts a new attempt.',
+    parameters: {
+      properties: {
+        ...learnerParam,
+        roadmapId: { type: 'string' },
+        accepted: { type: 'boolean', description: 'true only when the learner explicitly agreed to the final quiz; false when they declined or skipped' },
+      },
+      required: ['roadmapId', 'accepted'],
+    },
+    async execute(args, exec) {
+      const { progressStore } = await stores(exec, args);
+      const result = await progressStore.recordFinalConsent(
+        requireString(args, 'roadmapId'),
+        args.accepted,
+      );
+      const exam = result.finalExam;
+      return {
+        roadmapId: result.roadmap.id,
+        status: exam.status,
+        attempt: exam.attempt,
+        progress: result.progress,
+        ...(exam.status === 'accepted'
+          ? { nextStep: 'Consent recorded. Start the adaptive final quiz: register the first question with ai_learn_final_question, then ask it.' }
+          : exam.status === 'declined'
+            ? { nextStep: 'The learner declined the final quiz. Do not quiz them and do not mention it again; close the course warmly.' }
+            : {}),
+      };
+    },
+  });
+
+  const finalQuestion = defineTool({
+    name: 'ai_learn_final_question',
+    description:
+      'Register the next final-exam question BEFORE asking it. Only valid after ai_learn_final_offer accepted=true. Ask one question at a time (the exam is adaptive: no new question until the previous one is answered). nodeIds lists every roadmap node this question assesses; level 1=recall/basic understanding, 2=application/reasoning, 3=transfer/synthesis/edge case. Cover yet-uncovered nodes. AFTER ANY CORRECT ANSWER at level 1 or 2 you MUST ask a deeper follow-up on that same question: pass parentQuestionId=<that question id> and level=result.nextLevel; the store rejects anything else. Never pass parentQuestionId for a question answered incorrectly.',
+    parameters: {
+      properties: {
+        ...learnerParam,
+        roadmapId: { type: 'string' },
+        text: { type: 'string', description: 'the complete question text, scenario-based and unambiguous' },
+        nodeIds: { type: 'array', items: { type: 'string' }, description: 'roadmap node ids this question assesses (at least one)' },
+        level: { type: 'integer', minimum: 1, maximum: 3, description: '1=recall/understanding, 2=application/reasoning, 3=transfer/synthesis/edge case' },
+        parentQuestionId: { type: 'string', description: 'REQUIRED when the previous answer was correct and level < 3: the id of the question being deepened. Omit for a new topic question.' },
+      },
+      required: ['roadmapId', 'text', 'nodeIds', 'level'],
+    },
+    async execute(args, exec) {
+      const { progressStore } = await stores(exec, args);
+      const result = await progressStore.addFinalQuestion(requireString(args, 'roadmapId'), {
+        text: args.text,
+        nodeIds: args.nodeIds,
+        level: args.level,
+        parentQuestionId: args.parentQuestionId,
+      });
+      return {
+        question: result.question,
+        progress: result.progress,
+        nextStep: 'Ask this question now (one question only) and wait for the learner\u2019s answer.',
+      };
+    },
+  });
+
+  const finalAnswer = defineTool({
+    name: 'ai_learn_final_answer',
+    description:
+      'Judge and record the learner\u2019s answer to a final-exam question. correct=true: when level < 3 the result nextStep is "go-deeper" — immediately ask a deeper follow-up (ai_learn_final_question with parentQuestionId and level=nextLevel) before any other question. correct=false: UNLIKE normal tutoring you MUST immediately tell the learner the correct answer and the reason; therefore correctAnswer and explanation are REQUIRED (plus cause), and the result echoes them under mustTellLearner. Ask a different question instead of re-answering the same one. Use ask_user_question for enumerable answers, plain text for open explanations.',
+    parameters: {
+      properties: {
+        ...learnerParam,
+        roadmapId: { type: 'string' },
+        questionId: { type: 'string' },
+        answer: { type: 'string', description: 'the learner\u2019s answer verbatim (record "不知道" / silence as such)' },
+        correct: { type: 'boolean', description: 'true only when fully correct; partial understanding counts as false' },
+        cause: { type: 'string', enum: ERROR_CAUSE_ENUM, description: 'required when correct=false: the misconception category' },
+        correctAnswer: { type: 'string', description: 'required when correct=false: the standard answer you will tell the learner' },
+        explanation: { type: 'string', description: 'required when correct=false: WHY the learner is wrong and the underlying mechanism — the reason you will tell the learner' },
+      },
+      required: ['roadmapId', 'questionId', 'answer', 'correct'],
+    },
+    async execute(args, exec) {
+      const { profileStore, progressStore } = await stores(exec, args);
+      const saysFalse = args.correct === false || args.correct === 'false';
+      if (saysFalse) {
+        if (!args.cause) {
+          throw new Error(`cause is required when correct=false; one of ${ERROR_CAUSE_ENUM.join(', ')}`);
+        }
+        if (!ERROR_CAUSE_ENUM.includes(args.cause)) {
+          throw new Error(`cause must be one of ${ERROR_CAUSE_ENUM.join(', ')}`);
+        }
+      }
+      const result = await progressStore.recordFinalAnswer(requireString(args, 'roadmapId'), {
+        questionId: requireString(args, 'questionId'),
+        answer: args.answer,
+        correct: args.correct,
+        cause: args.cause,
+        correctAnswer: args.correctAnswer,
+        explanation: args.explanation,
+      });
+      const attempt = result.attempt;
+      if (!attempt.correct) await profileStore.recordErrorCause(attempt.cause);
+      return {
+        questionId: result.question.id,
+        level: result.question.level,
+        nodeIds: result.question.nodeIds,
+        correct: attempt.correct,
+        attempt: {
+          answer: attempt.answer,
+          correct: attempt.correct,
+          ...(attempt.cause ? { cause: attempt.cause } : {}),
+          ...(attempt.correctAnswer ? { correctAnswer: attempt.correctAnswer } : {}),
+          ...(attempt.explanation ? { explanation: attempt.explanation } : {}),
+        },
+        nextStep: result.nextStep,
+        nextLevel: result.nextLevel,
+        progress: result.progress,
+        ...(attempt.correct
+          ? result.nextStep === 'go-deeper'
+            ? {
+                requiredNext:
+                  `The learner got it right (level ${result.question.level}). NOW ask a deeper follow-up with ai_learn_final_question: ` +
+                  `parentQuestionId="${result.question.id}", level=${result.nextLevel}. Do not move to another node yet.`,
+              }
+            : {
+                nextAction:
+                  'Level 3 answered correctly — the deepest level reached. Ask the next question for an uncovered node, or if every node is covered call ai_learn_final_report.',
+              }
+          : {
+              mustTellLearner: {
+                correctAnswer: attempt.correctAnswer,
+                explanation: attempt.explanation,
+              },
+              requiredNext:
+                'NOW tell the learner the correct answer AND the reason their answer was wrong/misconceived (do not withhold it or reply with another question). Then move on to an uncovered node.',
+            }),
+      };
+    },
+    meta: (_args, result) => ({
+      correct: result.correct,
+      answer: result.attempt.answer,
+      cause: result.attempt.cause ?? null,
+      correctAnswer: result.attempt.correctAnswer ?? null,
+      explanation: result.attempt.explanation ?? null,
+      nextStep: result.nextStep,
+      nextLevel: result.nextLevel,
+    }),
+  });
+
+  const finalReport = defineTool({
+    name: 'ai_learn_final_report',
+    description:
+      'Finish the final quiz and persist the per-node knowledge report. Call only after every roadmap node has been tested, every correct answer below level 3 got its deeper follow-up, and you have already told the learner the answer and reason for every wrong answer. Give every roadmap node a verdict: solid (needs at least one correct answer at level >= 2), partial, or gap; evidence should quote the learner\u2019s own words / specific performance. Fill strengths, gaps, misconceptions and concrete nextSteps. Afterwards present the report warmly in the learner\u2019s language so they see exactly what they know, what is shaky, and why.',
+    parameters: {
+      properties: {
+        ...learnerParam,
+        roadmapId: { type: 'string' },
+        summary: { type: 'string', description: '2–4 sentence overall judgment of what the learner truly knows' },
+        nodes: {
+          type: 'array',
+          description: 'one entry per roadmap node (every node must appear once, in any order)',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              nodeId: { type: 'string' },
+              verdict: { type: 'string', enum: ['solid', 'partial', 'gap'], description: 'solid=truly mastered with correct deeper evidence; partial=surface/partial; gap=not mastered' },
+              evidence: { type: 'string', description: 'what the learner said or did that proves this verdict — quote their words where possible' },
+            },
+            required: ['nodeId', 'verdict', 'evidence'],
+          },
+        },
+        strengths: { type: 'array', items: { type: 'string' }, description: 'specific things the learner really owns' },
+        gaps: { type: 'array', items: { type: 'string' }, description: 'weak / missing knowledge points' },
+        misconceptions: { type: 'array', items: { type: 'string' }, description: 'actual misconceptions the learner showed, with the correction' },
+        nextSteps: { type: 'array', items: { type: 'string' }, description: 'concrete remedies / what to review or practise next' },
+      },
+      required: ['roadmapId', 'summary', 'nodes'],
+    },
+    async execute(args, exec) {
+      const { progressStore } = await stores(exec, args);
+      const result = await progressStore.recordFinalReport(requireString(args, 'roadmapId'), {
+        summary: args.summary,
+        nodes: args.nodes,
+        strengths: args.strengths,
+        gaps: args.gaps,
+        misconceptions: args.misconceptions,
+        nextSteps: args.nextSteps,
+      });
+      return {
+        report: result.report,
+        nextStep:
+          'Present this knowledge report to the learner now: overall verdict, each node as solid / partial / gap with evidence, strengths, gaps, misconceptions (with the right answer and why), and concrete next steps. Be encouraging and specific; do not expose tool names or level numbers.',
+      };
+    },
+  });
+
   return [
     diagnose,
     createRoadmap,
@@ -497,5 +703,9 @@ export function createLearnTools({ registry, masteryThreshold }) {
     learners,
     exportTool,
     importTool,
+    finalOffer,
+    finalQuestion,
+    finalAnswer,
+    finalReport,
   ];
 }

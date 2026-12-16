@@ -2,7 +2,7 @@
  * Tutor activation gate.
  *
  * Opening DSH must not put the private-tutor protocol into every conversation:
- * the 14 `ai_learn_*` tool schemas alone are several thousand tokens, and a
+ * the 18 `ai_learn_*` tool schemas alone are several thousand tokens, and a
  * session about, say, fixing a build script has no use for them.
  *
  * A session only gets the toolset once it has actually asked for a tutor:

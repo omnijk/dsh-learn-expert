@@ -13,6 +13,7 @@ Changes in this fork / 本分支的改动：
 - Rewrote the tutor system prompt (`src/skills/tutor/prompts/tutor-system.md`) and `SKILL.md` from a distilled teaching workflow.
 - Rewrote `README.md` / `docs/DETAIL.md` / locale metadata, replaced the icon.
 - Data format kept compatible with upstream (`dsh-learn/bundle`), so existing learner data continues to work.
+- Added two prompt-only reverse-interrogation skills, `grill-me` and `grill-with-docs`, inspired by Matt Pocock's series of the same names ([mattpocock/skills](https://github.com/mattpocock/skills)); their wording here was written for this project.
 
 If you are the upstream author and have any concern about this publication,
 please open an issue and it will be addressed promptly (including takedown).

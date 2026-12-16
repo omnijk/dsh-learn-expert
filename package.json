@@ -1,7 +1,7 @@
 {
   "name": "dsh-learn-expert",
-  "version": "1.2.3",
-  "description": "1v1 AI private tutor for DeepSeek Harness: diagnose first, teach section by section with Socratic questioning, gate progress on mastery, take notes in the learner's own words, and schedule spaced reviews. Ships a sidebar analysis panel with mastery timeline, roadmap DAG and activity heatmap.",
+  "version": "1.3.0",
+  "description": "1v1 AI private tutor for DeepSeek Harness: diagnose first, teach section by section with Socratic questioning, gate progress on mastery, take notes in the learner's own words, and schedule spaced reviews. When all nodes are mastered, offers an opt-in adaptive final quiz with a per-node knowledge report. Also bundles the grill-me / grill-with-docs reverse-interview skills. Ships a sidebar analysis panel with mastery timeline, roadmap DAG and activity heatmap.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -19,6 +19,9 @@
   ],
   "engines": {
     "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test"
   },
   "exports": {
     ".": "./index.js",

@@ -288,7 +288,16 @@ export class LearnerRegistry {
     byKey.set(canonicalRoot(current), current);
     byKey.delete(canonicalRoot(this.fallbackRoot));
     byKey.delete(canonicalRoot(current));
-    const ordered = [this.fallbackRoot, current, ...byKey.values()];
+    // `current` equals `fallbackRoot` whenever no workspace resolves (e.g. the
+    // Web panel calls aggregate(null)). The previous literal list then held the
+    // same folder twice, despite the comment above, doubling every course that
+    // lived in the fallback root. De-duplicate here as well as in `byKey`.
+    const orderedByKey = new Map();
+    for (const root of [this.fallbackRoot, current, ...byKey.values()]) {
+      const key = canonicalRoot(root);
+      if (!orderedByKey.has(key)) orderedByKey.set(key, root);
+    }
+    const ordered = [...orderedByKey.values()];
     const merged = { roots: ordered, learners: [], roadmaps: [], reviewItems: [], diagnoses: [] };
     const seenLearnerDirs = new Set();
     for (const root of ordered) {
