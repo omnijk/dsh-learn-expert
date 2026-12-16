@@ -70,6 +70,15 @@ test('apply registers 18 tutor tools plus the learn-expert / grill-me / grill-wi
     assert.match(learn.content, /初始路线图最多 10 个节点/);
     assert.match(learn.content, /format: "md"/);
     assert.match(learn.content, /导出学习记录/);
+    // Normal teaching follow-ups live at the end of the reply body, never in
+    // ask_user_question popup cards.
+    assert.match(learn.content, /提问方式（最高优先级）：教学追问写在回复正文最后，不用弹窗/);
+    assert.match(learn.content, /正常教学中的一切提问[\s\S]*都必须写成纯文本，放在模型回复正文的最后。不要为这些问题调用 `ask_user_question` 弹窗选项卡/);
+    assert.match(learn.content, /最后一段\/最后几行必须是问题本身/);
+    assert.match(learn.content, /不要用 `ask_user_question` 弹窗发节末考核题/);
+    assert.doesNotMatch(learn.content, /凡是答案可枚举的问题，一律用/);
+    assert.doesNotMatch(learn.content, /探测答案可枚举时用选项卡收尾/);
+    assert.doesNotMatch(learn.content, /答案可枚举的用选项卡，两题可在一次/);
 
     // Initial-roadmap cap and the Markdown export format are discoverable from
     // the tool schemas the model sees.
@@ -79,6 +88,9 @@ test('apply registers 18 tutor tools plus the learn-expert / grill-me / grill-wi
     assert.match(exportTool.description, /format="md"/);
     assert.deepEqual(Array.from(exportTool.parameters.properties.format.enum), ['json', 'md']);
     assert.equal(typeof exportTool.parameters.properties.roadmapId, 'object');
+    const checkpointTool = registeredTools.find(({ tool }) => tool.name === 'ai_learn_checkpoint').tool;
+    assert.match(checkpointTool.description, /AT THE VERY END/);
+    assert.match(checkpointTool.description, /Do NOT use ask_user_question popup cards/);
 
     // --- shared grilling engine is present in both skills ---
     for (const skill of [grillMe, grillWithDocs]) {

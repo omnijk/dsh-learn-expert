@@ -216,7 +216,7 @@ export function createLearnTools({ registry, masteryThreshold, exportRecord }) {
   const checkpoint = defineTool({
     name: 'ai_learn_checkpoint',
     description:
-      'Store the checkpoint questions (1-2: one understanding, one transfer) you wrote for a finished node. Ask them next — batched in one ask_user_question call when answers are enumerable — then collect answers with ai_learn_submit_answer.',
+      'Store the checkpoint questions (1-2: one understanding, one transfer) you wrote for a finished node. Ask them next in your normal reply body AT THE VERY END as plain Markdown (number the questions; if answers are enumerable list the options A/B/C inline). Do NOT use ask_user_question popup cards for these teaching questions. Then collect answers with ai_learn_submit_answer.',
     parameters: {
       properties: {
         ...learnerParam,
